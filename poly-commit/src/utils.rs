@@ -6,8 +6,9 @@ use ark_std::vec::Vec;
 use num_traits::Float;
 #[cfg(feature = "parallel")]
 use rayon::{
-    iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator},
+    iter::{IntoParallelRefIterator, ParallelIterator},
     prelude::IndexedParallelIterator,
+    slice::ParallelSliceMut,
 };
 
 /// Takes as input a struct, and converts them to a series of bytes. All traits
@@ -68,10 +69,11 @@ impl<F: Field> Matrix<F> {
             entry_list.len()
         );
 
-        // TODO more efficient to run linearly?
-        let entries: Vec<Vec<F>> = (0..n)
-            .map(|row| (0..m).map(|col| entry_list[m * row + col]).collect())
-            .collect();
+        let entries: Vec<Vec<F>> = if m == 0 {
+            ark_std::vec![Vec::new(); n]
+        } else {
+            entry_list.chunks_exact(m).map(|row| row.to_vec()).collect()
+        };
 
         Self { n, m, entries }
     }
@@ -120,6 +122,15 @@ impl<F: Field> Matrix<F> {
             .collect()
     }
 
+    /// Returns a single column of self without transposing the full matrix.
+    pub(crate) fn col(&self, col: usize) -> Vec<F> {
+        let mut out = Vec::with_capacity(self.n);
+        for row in &self.entries {
+            out.push(row[col]);
+        }
+        out
+    }
+
     /// Returns the product v * self, where v is interpreted as a row vector. In other words,
     /// it returns a linear combination of the rows of self with coefficients given by v.
     ///
@@ -133,25 +144,79 @@ impl<F: Field> Matrix<F> {
             self.n
         );
 
-        cfg_into_iter!(0..self.m)
-            .map(|col| {
-                inner_product(
-                    v,
-                    &cfg_into_iter!(0..self.n)
-                        .map(|row| self.entries[row][col])
-                        .collect::<Vec<F>>(),
-                )
-            })
-            .collect()
+        let mut out = ark_std::vec![F::zero(); self.m];
+        if self.n == 0 || self.m == 0 {
+            return out;
+        }
+
+        #[cfg(feature = "parallel")]
+        {
+            const TILE_COLS: usize = 64;
+            if self.m > TILE_COLS {
+                out.par_chunks_mut(TILE_COLS)
+                    .enumerate()
+                    .for_each(|(tile_idx, out_chunk)| {
+                        let col_start = tile_idx * TILE_COLS;
+                        let col_end = col_start + out_chunk.len();
+                        for (row, &coeff) in self.entries.iter().zip(v.iter()) {
+                            if coeff.is_zero() {
+                                continue;
+                            }
+                            for (acc, &entry) in
+                                out_chunk.iter_mut().zip(&row[col_start..col_end])
+                            {
+                                *acc += coeff * entry;
+                            }
+                        }
+                    });
+                return out;
+            }
+        }
+
+        for (row, &coeff) in self.entries.iter().zip(v.iter()) {
+            if coeff.is_zero() {
+                continue;
+            }
+            for (acc, &entry) in out.iter_mut().zip(row.iter()) {
+                *acc += coeff * entry;
+            }
+        }
+        out
     }
 }
 
 #[inline]
 pub(crate) fn inner_product<F: Field>(v1: &[F], v2: &[F]) -> F {
-    ark_std::cfg_iter!(v1)
-        .zip(v2)
-        .map(|(li, ri)| *li * ri)
-        .sum()
+    let len = v1.len().min(v2.len());
+    #[cfg(feature = "parallel")]
+    if len >= 1024 {
+        return v1[..len]
+            .par_iter()
+            .zip(&v2[..len])
+            .map(|(li, ri)| *li * ri)
+            .sum();
+    }
+
+    let a = &v1[..len];
+    let b = &v2[..len];
+    let mut acc0 = F::zero();
+    let mut acc1 = F::zero();
+    let mut acc2 = F::zero();
+    let mut acc3 = F::zero();
+    let mut i = 0;
+    while i + 4 <= len {
+        acc0 += a[i] * b[i];
+        acc1 += a[i + 1] * b[i + 1];
+        acc2 += a[i + 2] * b[i + 2];
+        acc3 += a[i + 3] * b[i + 3];
+        i += 4;
+    }
+    let mut sum = (acc0 + acc1) + (acc2 + acc3);
+    while i < len {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
 }
 
 #[inline]
@@ -283,5 +348,35 @@ pub(crate) mod tests {
         // by giving the result in the integers and then converting to Fr
         // we ensure the test will still pass even if Fr changes
         assert_eq!(mat.row_mul(&v), to_field::<Fr>(vec![4088, 4431, 543]));
+    }
+
+    #[test]
+    fn test_col() {
+        let rows: Vec<Vec<Fr>> = vec![
+            to_field(vec![4, 76, 11]),
+            to_field(vec![14, 92, 22]),
+            to_field(vec![17, 89, 33]),
+        ];
+
+        let mat = Matrix::new_from_rows(rows);
+        assert_eq!(mat.col(0), to_field(vec![4, 14, 17]));
+        assert_eq!(mat.col(1), to_field(vec![76, 92, 89]));
+        assert_eq!(mat.col(2), to_field(vec![11, 22, 33]));
+    }
+
+    #[test]
+    fn test_row_mul_tiled_and_inner_product() {
+        let n = 16;
+        let m = 130; // exercises tiled path (> 64 columns)
+        let flat: Vec<Fr> = (0..(n * m) as u64).map(|x| Fr::from(x + 1)).collect();
+        let mat = Matrix::new_from_flat(n, m, &flat);
+        let mut v: Vec<Fr> = (0..n as u64).map(|x| Fr::from(x + 3)).collect();
+        v[0] = Fr::from(0u64); // exercise zero-coefficient skip
+
+        let got = mat.row_mul(&v);
+        for col in 0..m {
+            let expected = inner_product(&v, &mat.col(col));
+            assert_eq!(got[col], expected);
+        }
     }
 }

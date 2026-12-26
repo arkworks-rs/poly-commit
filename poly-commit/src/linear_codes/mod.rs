@@ -547,10 +547,8 @@ where
     let mut queried_columns = Vec::with_capacity(t);
     let mut paths = Vec::with_capacity(t);
 
-    let ext_mat_cols = ext_mat.cols();
-
     for i in indices {
-        queried_columns.push(ext_mat_cols[i].clone());
+        queried_columns.push(ext_mat.col(i));
         paths.push(
             col_tree
                 .generate_proof(i)
