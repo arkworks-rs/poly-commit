@@ -122,6 +122,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn check_rejects_proof_with_invalid_merkle_path() {
+        let degree = 4;
+        let mut rng = &mut test_rng();
+        // just to make sure we have the right degree given the FFT domain for our field
+        let leaf_hash_param = <LeafH as CRHScheme>::setup(&mut rng).unwrap();
+        let two_to_one_hash_param = <CompressH as TwoToOneCRHScheme>::setup(&mut rng)
+            .unwrap()
+            .clone();
+        let col_hash_params = <ColHasher<Fr, Blake2s256> as CRHScheme>::setup(&mut rng).unwrap();
+        let check_well_formedness = true;
+
+        let pp: LigeroPCParams<Fr, MTConfig, ColHasher<_, _>> = LigeroPCParams::new(
+            128,
+            4,
+            check_well_formedness,
+            leaf_hash_param,
+            two_to_one_hash_param,
+            col_hash_params,
+        );
+
+        let (ck, vk) = LigeroPCS::trim(&pp, 0, 0, None).unwrap();
+
+        let rand_chacha = &mut ChaCha20Rng::from_rng(test_rng()).unwrap();
+        let labeled_poly = LabeledPolynomial::new(
+            "test".to_string(),
+            rand_poly(degree, None, rand_chacha),
+            None,
+            None,
+        );
+
+        let mut test_sponge = test_sponge::<Fr>();
+        let (c, rands) = LigeroPCS::commit(&ck, &[labeled_poly.clone()], None).unwrap();
+
+        let point = Fr::rand(rand_chacha);
+
+        let value = labeled_poly.evaluate(&point);
+
+        let mut proof = LigeroPCS::open(
+            &ck,
+            &[labeled_poly],
+            &c,
+            &point,
+            &mut (test_sponge.clone()),
+            &rands,
+            None,
+        )
+        .unwrap();
+        assert!(
+            LigeroPCS::check(&vk, &c, &point, [value], &proof, &mut test_sponge, None).unwrap()
+        );
+
+        // Corrupt the sibling hash of the first opened column's Merkle path.
+        // `check` must not accept a proof whose Merkle path does not lead to the committed root.
+        proof[0].opening.paths[0].leaf_sibling_hash[0] ^= 1;
+        let result = LigeroPCS::check(
+            &vk,
+            &c,
+            &point,
+            [value],
+            &proof,
+            &mut crate::utils::test_sponge::<Fr>(),
+            None,
+        );
+        assert!(!matches!(result, Ok(true)));
+    }
+
     fn rand_point<F: Field>(_: Option<usize>, rng: &mut ChaCha20Rng) -> F {
         F::rand(rng)
     }
